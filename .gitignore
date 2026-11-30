@@ -1,0 +1,28 @@
+# Data and trained models (large, re-created by the pipeline)
+data/
+*.parquet
+*.joblib
+*.json.zip
+archive.zip
+
+# Generated report assets (re-created by report_assets.py)
+report_assets/
+
+# Python
+__pycache__/
+*.pyc
+.venv/
+venv/
+.ipynb_checkpoints/
+
+# Editors / OS
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db
+
+# LaTeX build files (if the report is built locally)
+*.aux
+*.log
+*.out
+*.synctex.gz
