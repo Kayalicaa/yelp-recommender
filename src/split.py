@@ -1,29 +1,39 @@
-"""STEP 3 - Train/test split. [Person B]
-
-Per-user 80%/20% split: 20% of each user's reviews go to the test set,
-so every test user also has a history in the training set.
-"""
+"""Reproducible random 80/20 split within each user's deduplicated history."""
 import pandas as pd
 from sklearn.model_selection import train_test_split
+
 import config
+from src.data_loading import REVIEW_COLUMNS, require_columns, require_ids, require_unique
 
 
-def split_per_user(rev: pd.DataFrame):
+def split_per_user(rev: pd.DataFrame, *, seed: int = config.RANDOM_STATE):
+    require_columns(rev, REVIEW_COLUMNS, "Reviews to split")
+    require_ids(rev, ("review_id", "user_id", "business_id"), "Reviews to split")
+    require_unique(rev, "review_id", "Reviews to split")
+    if rev.duplicated(["user_id", "business_id"]).any():
+        raise ValueError("Deduplicate reviews by user and business before splitting.")
     train_parts, test_parts = [], []
-    for _, g in rev.groupby("user_id"):
-        if len(g) < 5:                       # users with very few reviews stay in train only
-            train_parts.append(g)
+    for _, history in rev.sort_values("review_id").groupby("user_id"):
+        if len(history) < 5:
+            train_parts.append(history)
             continue
-        tr, te = train_test_split(g, test_size=config.TEST_SIZE,
-                                  random_state=config.RANDOM_STATE)
-        train_parts.append(tr)
-        test_parts.append(te)
-    return pd.concat(train_parts), pd.concat(test_parts)
+        train, test = train_test_split(history, test_size=config.TEST_SIZE, random_state=seed)
+        train_parts.append(train)
+        test_parts.append(test)
+    empty = rev.iloc[:0].reset_index(drop=True)
+    train = pd.concat(train_parts, ignore_index=True) if train_parts else empty.copy()
+    test = pd.concat(test_parts, ignore_index=True) if test_parts else empty.copy()
+    return train, test
+
+
+def main(processed_dir=None):
+    processed_dir = config.PROCESSED_DIR if processed_dir is None else processed_dir
+    reviews = pd.read_parquet(processed_dir / "reviews.parquet")
+    train, test = split_per_user(reviews)
+    train.to_parquet(processed_dir / "train.parquet", index=False)
+    test.to_parquet(processed_dir / "test.parquet", index=False)
+    print(f"Train: {len(train):,}  Test: {len(test):,}")
 
 
 if __name__ == "__main__":
-    rev = pd.read_parquet(config.PROCESSED_DIR / "reviews.parquet")
-    train, test = split_per_user(rev)
-    train.to_parquet(config.PROCESSED_DIR / "train.parquet")
-    test.to_parquet(config.PROCESSED_DIR / "test.parquet")
-    print(f"Train: {len(train)}  Test: {len(test)}")
+    main()

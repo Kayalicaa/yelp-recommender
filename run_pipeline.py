@@ -1,31 +1,41 @@
-"""MAIN MODEL: content (category+attributes+city) + review-text TF-IDF + same-city constraint (variant 8).
-Saves the model for the GUI and evaluates it on the test set.
+"""Train the selected model, evaluate on the test split, and save it for Streamlit."""
+from pathlib import Path
+from tempfile import TemporaryDirectory
 
-Order:  python -m src.data_loading -> python -m src.preprocessing -> python -m src.split
-        python -m src.review_text -> python run_pipeline.py -> streamlit run app.py
-"""
-import json
 import joblib
 import pandas as pd
+
 import config
-from src.review_text import build_text_docs, add_text_to_content
-from src.recommender import ContentRecommender
-from src.evaluate import evaluate, evaluate_popularity_baseline
+from experiment import business_tables, fit_variant, load_selection, write_json
+from src.evaluate import evaluate, evaluate_baselines, target_cohort
 
-biz = pd.read_parquet(config.PROCESSED_DIR / "business.parquet")
-train = pd.read_parquet(config.PROCESSED_DIR / "train.parquet")
-test = pd.read_parquet(config.PROCESSED_DIR / "test.parquet")
-review_text = pd.read_parquet(config.PROCESSED_DIR / "review_text.parquet")
 
-# Business content: base content + text of TRAINING reviews only (no leakage)
-biz_txt = add_text_to_content(biz, build_text_docs(train, review_text))
+def main(*, processed_dir=None, model_dir=None):
+    processed_dir = config.PROCESSED_DIR if processed_dir is None else processed_dir
+    model_dir = config.model_dir() if model_dir is None else model_dir
+    selection = load_selection(model_dir)
+    spec = selection["selected"]
+    biz = pd.read_parquet(processed_dir / "business.parquet")
+    train = pd.read_parquet(processed_dir / "train.parquet")
+    tables = business_tables(biz, train, processed_dir, [spec])
+    model = fit_variant(spec, tables, train)
+    test = pd.read_parquet(processed_dir / "test.parquet")
+    cohort = target_cohort(test)
+    results = {
+        "model_selection": selection,
+        "main_model": evaluate(model, cohort=cohort),
+        **evaluate_baselines(model, cohort),
+    }
+    # Publish the model only after serialization has completed successfully.
+    with TemporaryDirectory(dir=model_dir) as temporary:
+        staged = Path(temporary)
+        joblib.dump(model, staged / "recommender.joblib")
+        write_json(staged / "metrics.json", results)
+        (staged / "metrics.json").replace(model_dir / "metrics.json")
+        (staged / "recommender.joblib").replace(model_dir / "recommender.joblib")
+    print(f"Saved variant {spec['variant']} and test metrics in {model_dir}.")
+    return model
 
-model = ContentRecommender(same_city=True, tfidf_kwargs=config.TEXT_TFIDF).fit(biz_txt, train)
-joblib.dump(model, config.MODEL_DIR / "recommender.joblib")
-print("Model saved.")
 
-results = {"main_model": evaluate(model, test, max_users=10**9),
-           "popularity_baseline": evaluate_popularity_baseline(train, test, max_users=10**9)}
-for name, r in results.items():
-    print(name, {k: round(v, 4) if isinstance(v, float) else v for k, v in r.items()})
-(config.MODEL_DIR / "metrics.json").write_text(json.dumps(results, indent=2))
+if __name__ == "__main__":
+    main()

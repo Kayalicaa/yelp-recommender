@@ -1,9 +1,10 @@
-pandas
+pandas>=2.0
 numpy
 scikit-learn
 scipy
 nltk
 matplotlib
-streamlit
+streamlit>=1.28
 joblib
 pyarrow
+jinja2

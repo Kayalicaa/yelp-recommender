@@ -1,66 +1,167 @@
-"""Compares model variants (for the ablation table in the report). Run: python experiment.py val | final"""
-import sys
+"""Select on validation and compare the selected variant on the held-out test set."""
+import argparse
+import json
+
 import pandas as pd
+
 import config
+from src.evaluate import evaluate, evaluate_baselines, target_cohort
 from src.preprocessing import clean_text
 from src.recommender import ContentRecommender
-from src.review_text import build_text_docs, add_text_to_content
-from src.evaluate import evaluate, evaluate_popularity_baseline
+from src.review_text import add_text_to_content, build_text_docs
+from src.split import split_per_user
+
+SELECTION_FILE = "model_selection.json"
+DEFAULT_VARIANT = 8
+VALIDATION_USER_LIMIT = 1000
+FINAL_VARIANTS = (1, 3, 8, 9)
 
 
-TEXT_TFIDF = config.TEXT_TFIDF
-
-
-def run(biz, train, test, review_text=None, max_users=500, only=None):
-    cat_only = biz["categories"].fillna("").str.replace(",", " ").apply(clean_text)
-    biz_cat = biz.assign(content=cat_only)
-    variants = [  # (name, business table, model parameters)
-        ("1) content (category+attributes+city)", biz, {}),
-        ("2) category only", biz_cat, {}),
-        ("3) content + same city", biz, {"same_city": True}),
-        ("4) category only + same city", biz_cat, {"same_city": True}),
-        ("5) category + city + popularity 0.1", biz_cat, {"same_city": True, "pop_weight": 0.1}),
-        ("6) category + city + popularity 0.3", biz_cat, {"same_city": True, "pop_weight": 0.3}),
+def variant_specs(text_tfidf=None):
+    text_tfidf = config.TEXT_TFIDF if text_tfidf is None else text_tfidf
+    variants = [
+        ("content (category+attributes+city)", "metadata", False, 0.0),
+        ("category only", "category", False, 0.0),
+        ("content + same city", "metadata", True, 0.0),
+        ("category only + same city", "category", True, 0.0),
+        ("category + city + popularity 0.1", "category", True, 0.1),
+        ("category + city + popularity 0.3", "category", True, 0.3),
+        ("content + review text", "review_text", False, 0.0),
+        ("content + review text + same city", "review_text", True, 0.0),
+        ("content + review text + same city + popularity 0.3", "review_text", True, 0.3),
     ]
-    if review_text is not None:   # review-text variants (built from training reviews only)
-        biz_txt = add_text_to_content(biz, build_text_docs(train, review_text))
-        variants += [
-            ("7) content + review text", biz_txt, {"tfidf_kwargs": TEXT_TFIDF}),
-            ("8) content + review text + same city", biz_txt,
-             {"tfidf_kwargs": TEXT_TFIDF, "same_city": True}),
-            ("9) review text + city + popularity 0.3 (hybrid)", biz_txt,
-             {"tfidf_kwargs": TEXT_TFIDF, "same_city": True, "pop_weight": 0.3}),
-        ]
-    if only:   # only the listed variant numbers (e.g. ["1", "3", "8", "9"])
-        variants = [v for v in variants if v[0].split(")")[0] in only]
+    return {
+        i: {
+            "variant": i,
+            "name": f"{i}) {name}",
+            "content": content,
+            "model_parameters": {
+                "same_city": city,
+                "top_cities": 2,
+                "pop_weight": weight,
+                "tfidf_kwargs": dict(text_tfidf) if content == "review_text" else {
+                    "max_features": config.TFIDF_MAX_FEATURES
+                },
+            },
+        }
+        for i, (name, content, city, weight) in enumerate(variants, start=1)
+    }
+
+
+def read_review_text(processed_dir):
+    path = processed_dir / "review_text.parquet"
+    if not path.is_file():
+        raise FileNotFoundError(f"{path} is missing. Run python -m src.review_text.")
+    return pd.read_parquet(path)
+
+
+def business_tables(biz, train, processed_dir, specs):
+    modes = {spec["content"] for spec in specs}
+    tables = {"metadata": biz}
+    if "category" in modes:
+        categories = biz["categories"].fillna("").str.replace(",", " ").map(clean_text)
+        tables["category"] = biz.assign(content=categories)
+    if "review_text" in modes:
+        docs = build_text_docs(train, read_review_text(processed_dir))
+        tables["review_text"] = add_text_to_content(biz, docs)
+    return tables
+
+
+def fit_variant(spec, tables, train):
+    return ContentRecommender(**spec["model_parameters"]).fit(tables[spec["content"]], train)
+
+
+def write_json(path, data):
+    path.write_text(json.dumps(data, indent=2, allow_nan=False) + "\n", encoding="utf-8")
+
+
+def default_selection(specs, source):
+    return {"source": source, "selected": specs[DEFAULT_VARIANT]}
+
+
+def load_selection(model_dir):
+    path = model_dir / SELECTION_FILE
+    if not path.is_file():
+        raise FileNotFoundError(f"{path} is missing. Run python experiment.py val first.")
+    return json.loads(path.read_text(encoding="utf-8"))
+
+
+def select_on_validation(specs, metrics):
+    k = config.TOP_N
+    if metrics[DEFAULT_VARIANT]["status"] == "no_target_users":
+        return default_selection(specs, "no_validation_targets")
+    # Use MAP first, then Recall, then Precision and finally the variant number.
+    winner = max(metrics, key=lambda i: (
+        metrics[i][f"MAP@{k}"], metrics[i][f"Recall@{k}"], metrics[i][f"Precision@{k}"], -i,
+    ))
+    return {
+        "source": "validation",
+        "selected": specs[winner],
+        "validation_metrics": metrics[winner],
+    }
+
+
+def compare(specs, biz, train, processed_dir, cohort, selected_id=None):
+    tables = business_tables(biz, train, processed_dir, specs.values())
+    scores = {}
     rows = []
-    for name, b, kw in variants:
-        m = ContentRecommender(**kw).fit(b, train)
-        r = evaluate(m, test, max_users=max_users)
-        rows.append({"model": name, **r})
-        print(name, {k: round(v, 4) for k, v in r.items() if k != "users_evaluated"}, flush=True)
-    r = evaluate_popularity_baseline(train, test, max_users=max_users)
-    rows.append({"model": "baseline: top-5 popular", **r})
-    df = pd.DataFrame(rows)
-    return df
+    for variant_id, spec in specs.items():
+        model = fit_variant(spec, tables, train)
+        scores[variant_id] = evaluate(model, cohort=cohort)
+        rows.append({
+            "model": spec["name"],
+            "selected": variant_id == selected_id,
+            **scores[variant_id],
+        })
+    baseline_names = {
+        "popularity_baseline": "baseline: global popularity",
+        "city_popularity_baseline": "baseline: city-constrained popularity",
+    }
+    # Both methods share the same catalog, and all experiment variants use two top cities.
+    for key, result in evaluate_baselines(model, cohort).items():
+        rows.append({"model": baseline_names[key], "selected": False, **result})
+    frame = pd.DataFrame(rows)
+    frame["recommendation_failures"] = frame["recommendation_failures"].map(json.dumps)
+    return frame, scores
+
+
+def main(argv=None, *, processed_dir=None, model_dir=None, text_tfidf=None):
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("mode", choices=("val", "final"))
+    args = parser.parse_args(argv)
+
+    processed_dir = config.PROCESSED_DIR if processed_dir is None else processed_dir
+    model_dir = config.model_dir() if model_dir is None else model_dir
+    specs = variant_specs(text_tfidf)
+    biz = pd.read_parquet(processed_dir / "business.parquet")
+    train = pd.read_parquet(processed_dir / "train.parquet")
+    model_dir.mkdir(parents=True, exist_ok=True)
+    if args.mode == "val":
+        train_sub, validation = split_per_user(train)
+        cohort = target_cohort(validation, VALIDATION_USER_LIMIT)
+        frame, scores = compare(specs, biz, train_sub, processed_dir, cohort)
+        selection = select_on_validation(specs, scores)
+        frame["selected"] = frame["model"] == selection["selected"]["name"]
+        write_json(model_dir / SELECTION_FILE, selection)
+        output = "experiment_validation.csv"
+    else:
+        selection = load_selection(model_dir)
+        selected = selection["selected"]
+        selected_id = selected["variant"]
+        specs[selected_id] = selected
+        # Keep the final comparison fixed in advance and always include the selected variant.
+        included = sorted(set(FINAL_VARIANTS) | {selected_id})
+        test = pd.read_parquet(processed_dir / "test.parquet")
+        cohort = target_cohort(test)
+        frame, _ = compare(
+            {variant_id: specs[variant_id] for variant_id in included},
+            biz, train, processed_dir, cohort, selected_id,
+        )
+        output = "final_test_results.csv"
+    frame.to_csv(model_dir / output, index=False)
+    print(frame.round(4).to_string(index=False))
+    return frame
 
 
 if __name__ == "__main__":
-    # STEP A (model selection, does NOT touch the test set):  python experiment.py val
-    # STEP B (final result, test set, all users):             python experiment.py final
-    mode = sys.argv[1] if len(sys.argv) > 1 else "val"
-    biz = pd.read_parquet(config.PROCESSED_DIR / "business.parquet")
-    train = pd.read_parquet(config.PROCESSED_DIR / "train.parquet")
-    test = pd.read_parquet(config.PROCESSED_DIR / "test.parquet")
-    rt_path = config.PROCESSED_DIR / "review_text.parquet"
-    rt = pd.read_parquet(rt_path) if rt_path.exists() else None
-    if mode == "val":
-        from src.split import split_per_user
-        train_sub, val = split_per_user(train)      # split the training set again 80%/20%
-        df = run(biz, train_sub, val, rt, max_users=1000)
-        out = "experiment_validation.csv"
-    else:
-        df = run(biz, train, test, rt, max_users=10**9, only=["1", "3", "8", "9"])
-        out = "final_test_results.csv"
-    df.to_csv(config.MODEL_DIR / out, index=False)
-    print("\n", df.round(4).to_string(index=False))
+    main()
