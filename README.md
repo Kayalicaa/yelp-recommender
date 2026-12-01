@@ -79,10 +79,19 @@ A relevant restaurant is a distinct held-out business rated at least 4 stars by 
 
 Duplicate recommendations occupy their original positions and can earn credit only once. With no target users, the status is `no_target_users` and metrics are JSON `null` or empty CSV cells.
 
+## GUI behavior and validation states
+
+The Streamlit app (`app.py`) loads `recommender.joblib` from `config.model_dir()` and handles all user-facing states without editing code:
+
+- **Valid user ID:** Displays up to 5 unseen restaurant recommendations with name, city, star rating, categories, and cosine similarity score, plus an expandable summary of the user's liked training restaurants.
+- **Empty input:** Shows a warning prompting the user to enter a User ID.
+- **Unknown user / no liked history / zero profile:** Displays the corresponding `RecommendationUnavailable` warning message cleanly.
+- **No eligible unseen candidates:** Displays an informational message instead of an empty list.
+
 ## Team responsibilities
 
-| Person | Responsibility |
+| Member | Responsibility |
 |--------|----------------|
-| A | data_loading, preprocessing, review_text, dataset table / EDA figures, report: Dataset + Preprocessing |
-| B | split, recommender, evaluate, experiments, result tables/figures, report: Methodology + Results + Discussion |
-| C | app.py (GUI), pipeline figure, GUI screenshot, report: Introduction + System Design + Conclusion + LaTeX/IEEE + references |
+| Mustafa Kayalıca | `data_loading`, `preprocessing`, `review_text`, `report_assets`, dataset table / EDA figures, report: Dataset + Preprocessing |
+| Burkay Çakar | `split`, `recommender`, `evaluate`, `experiment`, `demo`, tests & CI, result tables/figures, report: Methodology + Results + Discussion |
+| Ata Eren Atlı | `app.py` (Streamlit GUI), GUI tests & error-state verification, `README.md`, pipeline figure, GUI screenshots, report: Introduction + System Design + Conclusion + LaTeX/IEEE + references |
